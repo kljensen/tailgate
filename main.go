@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"tailscale.com/tsnet"
@@ -18,6 +19,7 @@ func main() {
 	hostname := flag.String("hostname", "tailgate", "Tailscale hostname")
 	listen := flag.String("listen", ":1080", "Port to listen on")
 	stateDir := flag.String("state-dir", "", "tsnet state directory")
+	advertiseTags := flag.String("advertise-tags", "", "Comma-separated Tailscale tags to advertise (e.g., tag:tailgate)")
 	verbose := flag.Bool("verbose", false, "Enable verbose logging")
 	showVersion := flag.Bool("version", false, "Print version and exit")
 	flag.Parse()
@@ -34,9 +36,19 @@ func main() {
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(logger)
 
+	var tags []string
+	if *advertiseTags != "" {
+		for _, t := range strings.Split(*advertiseTags, ",") {
+			if t = strings.TrimSpace(t); t != "" {
+				tags = append(tags, t)
+			}
+		}
+	}
+
 	tsServer := &tsnet.Server{
-		Hostname: *hostname,
-		Dir:      *stateDir,
+		Hostname:      *hostname,
+		Dir:           *stateDir,
+		AdvertiseTags: tags,
 	}
 	tsServer.Logf = func(format string, args ...any) {
 		slog.Debug(fmt.Sprintf("tsnet: "+format, args...))
