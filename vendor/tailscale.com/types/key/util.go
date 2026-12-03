@@ -1,4 +1,4 @@
-// Copyright (c) Tailscale Inc & AUTHORS
+// Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 package key
@@ -129,7 +129,7 @@ func PrivateTypesForTest() set.Set[reflect.Type] {
 		reflect.TypeFor[DiscoPrivate](),
 		reflect.TypeFor[MachinePrivate](),
 		reflect.TypeFor[NodePrivate](),
-		reflect.TypeFor[NLPrivate](),
+		reflect.TypeFor[TLPrivate](),
 		reflect.TypeFor[HardwareAttestationKey](),
 	)
 }

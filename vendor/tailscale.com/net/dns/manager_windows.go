@@ -1,4 +1,4 @@
-// Copyright (c) Tailscale Inc & AUTHORS
+// Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 package dns
@@ -6,17 +6,17 @@ package dns
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"net/netip"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"sort"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/sys/windows"
@@ -28,12 +28,15 @@ import (
 	"tailscale.com/health"
 	"tailscale.com/syncs"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/backoff"
+	"tailscale.com/util/coalescedop"
 	"tailscale.com/util/dnsname"
 	"tailscale.com/util/eventbus"
 	"tailscale.com/util/syspolicy/pkey"
 	"tailscale.com/util/syspolicy/policyclient"
 	"tailscale.com/util/syspolicy/ptype"
 	"tailscale.com/util/winutil"
+	"tailscale.com/util/winutil/winenv"
 )
 
 const (
@@ -42,6 +45,11 @@ const (
 
 var configureWSL = envknob.RegisterBool("TS_DEBUG_CONFIGURE_WSL")
 
+// disableHostsFileUpdatesLocal allows local diagnosis of expensive Windows
+// DNS Client hosts-file reloads without changing the tailnet policy.
+// On Windows, set it in %ProgramData%\Tailscale\tailscaled-env.txt and restart.
+var disableHostsFileUpdatesLocal = envknob.RegisterBool("TS_DEBUG_DISABLE_HOSTS_FILE_UPDATES")
+
 type windowsManager struct {
 	logf       logger.Logf
 	guid       string
@@ -49,11 +57,21 @@ type windowsManager struct {
 	nrptDB     *nrptRuleDatabase
 	wslManager *wslManager
 	polc       policyclient.Client
+	doV4       bool
+	doV6       bool
+	doNetBIOS  bool
 
 	unregisterPolicyChangeCb func() // called when the manager is closing
 
+	hostsOp *coalescedop.CoalescedOp // calls syncHosts
+
 	mu      syncs.Mutex
 	closing bool
+	hosts   []*HostEntry // most recently requested hosts file entries
+	// hostsCtx is done when hosts is superseded by a newer request,
+	// or it's time to give up on writing it.
+	hostsCtx    context.Context
+	hostsCancel context.CancelFunc
 }
 
 // NewOSConfigurator created a new OS configurator.
@@ -70,13 +88,18 @@ func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.B
 		polc:       polc,
 		wslManager: newWSLManager(logf, health),
 	}
+	ret.hostsOp = coalescedop.New(ret.syncHosts)
+
+	if err := ret.checkInterfaces(); err != nil {
+		return nil, err
+	}
 
 	if isWindows10OrBetter() {
 		ret.nrptDB = newNRPTRuleDatabase(logf)
 	}
 
 	var err error
-	if ret.unregisterPolicyChangeCb, err = polc.RegisterChangeCallback(ret.sysPolicyChanged); err != nil {
+	if ret.unregisterPolicyChangeCb, err = polc.RegisterChangeCallback("", ret.sysPolicyChanged); err != nil {
 		logf("error registering policy change callback: %v", err) // non-fatal
 	}
 
@@ -92,22 +115,42 @@ func NewOSConfigurator(logf logger.Logf, health *health.Tracker, bus *eventbus.B
 	return ret, nil
 }
 
-func (m *windowsManager) openInterfaceKey(pfx winutil.RegistryPathPrefix) (registry.Key, error) {
-	var key registry.Key
-	var err error
-	path := pfx.WithSuffix(m.guid)
-
-	m.mu.Lock()
-	closing := m.closing
-	m.mu.Unlock()
-	if closing {
-		// Do not wait for the interface key to appear if the manager is being closed.
-		// If it's being closed due to the removal of the wintun adapter,
-		// the key would already be gone by now and will not reappear until tailscaled is restarted.
-		key, err = registry.OpenKey(registry.LOCAL_MACHINE, string(path), registry.SET_VALUE)
-	} else {
-		key, err = winutil.OpenKeyWait(registry.LOCAL_MACHINE, path, registry.SET_VALUE)
+func (m *windowsManager) checkInterfaces() error {
+	guid, err := windows.GUIDFromString(m.guid)
+	if err != nil {
+		return err
 	}
+
+	luid, err := winipcfg.LUIDFromGUID(&guid)
+	if err != nil {
+		return err
+	}
+
+	_, err = luid.IPInterface(windows.AF_INET)
+	if err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
+		return fmt.Errorf("getting AF_INET interface: %w", err)
+	}
+	m.doV4 = err == nil
+
+	_, err = luid.IPInterface(windows.AF_INET6)
+	if err != nil && !errors.Is(err, windows.ERROR_NOT_FOUND) {
+		return fmt.Errorf("getting AF_INET6 interface: %w", err)
+	}
+	m.doV6 = err == nil
+
+	if !m.doV4 && !m.doV6 {
+		return errors.New("no IP interfaces available for dns configuration")
+	}
+
+	// NetBIOS is non-fatal
+	_, err = luid.IPInterface(windows.AF_NETBIOS)
+	m.doNetBIOS = err == nil
+	return nil
+}
+
+func (m *windowsManager) openInterfaceKey(pfx winutil.RegistryPathPrefix) (registry.Key, error) {
+	path := pfx.WithSuffix(m.guid)
+	key, err := registry.OpenKey(registry.LOCAL_MACHINE, string(path), registry.SET_VALUE)
 	if err != nil {
 		return 0, fmt.Errorf("opening %s: %w", path, err)
 	}
@@ -145,7 +188,7 @@ func (m *windowsManager) setSplitDNS(resolvers []netip.Addr, domains []dnsname.F
 		return fmt.Errorf("Split DNS unsupported on this Windows version")
 	}
 
-	defer m.nrptDB.Refresh()
+	defer m.nrptDB.NotifyPolicyChanged()
 	if len(resolvers) == 0 {
 		return m.nrptDB.DelAllRuleKeys()
 	}
@@ -237,15 +280,61 @@ func setTailscaleHosts(logf logger.Logf, prevHostsFile []byte, hosts []*HostEntr
 	return out.Bytes(), nil
 }
 
-// setHosts sets the hosts file to contain the given host entries.
-func (m *windowsManager) setHosts(hosts []*HostEntry) error {
+const (
+	hostsRetryInitialWait = 250 * time.Millisecond
+	hostsRetryMaxWait     = 30 * time.Second // in total
+)
+
+// setHosts requests that the hosts file contain the given host entries.
+// The file is updated in the background, as other processes, such as
+// the DNS Client service (Dnscache), may briefly have it open in a way
+// that prevents it from being replaced.
+func (m *windowsManager) setHosts(hosts []*HostEntry) {
+	m.mu.Lock()
+	if m.hostsCancel != nil {
+		m.hostsCancel()
+	}
+	m.hosts = hosts
+	m.hostsCtx, m.hostsCancel = context.WithTimeout(context.Background(), hostsRetryMaxWait)
+	m.mu.Unlock()
+	m.hostsOp.Do()
+}
+
+// syncHosts writes the most recently requested entries to the hosts file,
+// retrying on failure until they are superseded by a newer request,
+// which then gets its own run.
+func (m *windowsManager) syncHosts() {
+	m.mu.Lock()
+	ctx, hosts := m.hostsCtx, m.hosts
+	m.mu.Unlock()
+	bo := backoff.NewBackoff("hosts", m.logf, hostsRetryMaxWait,
+		backoff.WithInitialBackoff(hostsRetryInitialWait))
+	for ctx.Err() == nil {
+		err := m.writeHosts(hosts)
+		if err == nil {
+			return
+		}
+		m.logf("failed to update the hosts file: %v", err)
+		bo.BackOff(ctx, err)
+	}
+}
+
+// writeHosts sets the hosts file to contain the given host entries.
+func (m *windowsManager) writeHosts(hosts []*HostEntry) error {
 	systemDir, err := windows.GetSystemDirectory()
 	if err != nil {
 		return err
 	}
-	hostsFile := filepath.Join(systemDir, "drivers", "etc", "hosts")
+	driversDir := filepath.Join(systemDir, "drivers")
+	hostsFile := filepath.Join(driversDir, "etc", "hosts")
 	b, err := os.ReadFile(hostsFile)
-	if err != nil {
+	switch {
+	case err == nil:
+		// Continue.
+	case errors.Is(err, fs.ErrNotExist):
+		// Non-fatal, we'll just create a new hosts file.
+		m.logf("failed to read the hosts file: %v", err)
+	default:
 		return err
 	}
 	outB, err := setTailscaleHosts(m.logf, b, hosts)
@@ -257,17 +346,21 @@ func (m *windowsManager) setHosts(hosts []*HostEntry) error {
 		return nil
 	}
 
-	const fileMode = 0 // ignored on windows.
-
-	// This can fail spuriously with an access denied error, so retry it a
-	// few times.
-	for range 5 {
-		if err = atomicfile.WriteFile(hostsFile, outB, fileMode); err == nil {
-			return nil
-		}
-		time.Sleep(10 * time.Millisecond)
+	// Stage the new file outside of the etc directory, where creating
+	// and removing a temporary file would make the DNS Client service
+	// (Dnscache) reload the hosts file. It must be on the same volume
+	// as the hosts file to replace it.
+	tmpFile := filepath.Join(driversDir, "tailscale-hosts.tmp")
+	defer os.Remove(tmpFile) // no-op if the file is renamed
+	f, err := os.Create(tmpFile)
+	if err != nil {
+		return err
 	}
-	return err
+	_, err = f.Write(outB)
+	if err := errors.Join(err, f.Sync(), f.Close()); err != nil {
+		return err
+	}
+	return atomicfile.Rename(tmpFile, hostsFile)
 }
 
 // setPrimaryDNS sets the given resolvers and domains as the Tailscale
@@ -293,58 +386,66 @@ func (m *windowsManager) setPrimaryDNS(resolvers []netip.Addr, domains []dnsname
 		domStrs = append(domStrs, dom.WithoutTrailingDot())
 	}
 
-	key4, err := m.openInterfaceKey(winutil.IPv4TCPIPInterfacePrefix)
-	if err != nil {
-		return m.muteKeyNotFoundIfClosing(err)
-	}
-	defer key4.Close()
+	if m.doV4 {
+		key4, err := m.openInterfaceKey(winutil.IPv4TCPIPInterfacePrefix)
+		if err != nil {
+			return m.muteKeyNotFoundIfClosing(err)
+		}
+		defer key4.Close()
 
-	if len(ipsv4) == 0 {
-		if err := delValue(key4, "NameServer"); err != nil {
+		if len(ipsv4) == 0 {
+			if err := delValue(key4, "NameServer"); err != nil {
+				return err
+			}
+		} else if err := key4.SetStringValue("NameServer", strings.Join(ipsv4, ",")); err != nil {
 			return err
 		}
-	} else if err := key4.SetStringValue("NameServer", strings.Join(ipsv4, ",")); err != nil {
-		return err
-	}
 
-	if len(domains) == 0 {
-		if err := delValue(key4, "SearchList"); err != nil {
+		if len(domains) == 0 {
+			if err := delValue(key4, "SearchList"); err != nil {
+				return err
+			}
+		} else if err := key4.SetStringValue("SearchList", strings.Join(domStrs, ",")); err != nil {
 			return err
 		}
-	} else if err := key4.SetStringValue("SearchList", strings.Join(domStrs, ",")); err != nil {
-		return err
-	}
 
-	key6, err := m.openInterfaceKey(winutil.IPv6TCPIPInterfacePrefix)
-	if err != nil {
-		return m.muteKeyNotFoundIfClosing(err)
-	}
-	defer key6.Close()
-
-	if len(ipsv6) == 0 {
-		if err := delValue(key6, "NameServer"); err != nil {
+		// Disable LLMNR on the Tailscale interface. We don't do multicast, and we
+		// certainly don't do LLMNR, so it's pointless to make Windows try it. It is
+		// being deprecated.
+		if err := key4.SetDWordValue("EnableMulticast", 0); err != nil {
 			return err
 		}
-	} else if err := key6.SetStringValue("NameServer", strings.Join(ipsv6, ",")); err != nil {
-		return err
 	}
 
-	if len(domains) == 0 {
-		if err := delValue(key6, "SearchList"); err != nil {
+	if m.doV6 {
+		key6, err := m.openInterfaceKey(winutil.IPv6TCPIPInterfacePrefix)
+		if err != nil {
+			return m.muteKeyNotFoundIfClosing(err)
+		}
+		defer key6.Close()
+
+		if len(ipsv6) == 0 {
+			if err := delValue(key6, "NameServer"); err != nil {
+				return err
+			}
+		} else if err := key6.SetStringValue("NameServer", strings.Join(ipsv6, ",")); err != nil {
 			return err
 		}
-	} else if err := key6.SetStringValue("SearchList", strings.Join(domStrs, ",")); err != nil {
-		return err
-	}
 
-	// Disable LLMNR on the Tailscale interface. We don't do multicast, and we
-	// certainly don't do LLMNR, so it's pointless to make Windows try it. It is
-	// being deprecated.
-	if err := key4.SetDWordValue("EnableMulticast", 0); err != nil {
-		return err
-	}
-	if err := key6.SetDWordValue("EnableMulticast", 0); err != nil {
-		return err
+		if len(domains) == 0 {
+			if err := delValue(key6, "SearchList"); err != nil {
+				return err
+			}
+		} else if err := key6.SetStringValue("SearchList", strings.Join(domStrs, ",")); err != nil {
+			return err
+		}
+
+		// Disable LLMNR on the Tailscale interface. We don't do multicast, and we
+		// certainly don't do LLMNR, so it's pointless to make Windows try it. It is
+		// being deprecated.
+		if err := key6.SetDWordValue("EnableMulticast", 0); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -352,6 +453,10 @@ func (m *windowsManager) setPrimaryDNS(resolvers []netip.Addr, domains []dnsname
 
 func (m *windowsManager) disableLocalDNSOverrideViaNRPT() bool {
 	return m.knobs != nil && m.knobs.DisableLocalDNSOverrideViaNRPT.Load()
+}
+
+func (m *windowsManager) disableHostsFileUpdates() bool {
+	return disableHostsFileUpdatesLocal() || (m.knobs != nil && m.knobs.DisableHostsFileUpdates.Load())
 }
 
 func (m *windowsManager) SetDNS(cfg OSConfig) error {
@@ -399,9 +504,15 @@ func (m *windowsManager) SetDNS(cfg OSConfig) error {
 		if err := m.setSplitDNS(resolvers, domains); err != nil {
 			return err
 		}
-		if err := m.setHosts(nil); err != nil {
-			return err
+		var hosts []*HostEntry
+		if !m.disableHostsFileUpdates() && winenv.IsDomainJoined() {
+			// On domain-joined Windows devices the primary search domain (the one the device is joined to)
+			// always takes precedence over other search domains. This breaks MagicDNS when we are the primary
+			// resolver on the device (see #18712). To work around this Windows behavior, we should write MagicDNS
+			// host names the hosts file just as we do when we're not the primary resolver.
+			hosts = cfg.Hosts
 		}
+		m.setHosts(hosts)
 		if err := m.setPrimaryDNS(cfg.Nameservers, cfg.SearchDomains); err != nil {
 			return err
 		}
@@ -421,12 +532,12 @@ func (m *windowsManager) SetDNS(cfg OSConfig) error {
 			return err
 		}
 
-		// As we are not the primary resolver in this setup, we need to
-		// explicitly set some single name hosts to ensure that we can resolve
-		// them quickly and get around the 2.3s delay that otherwise occurs due
-		// to multicast timeouts.
-		if err := m.setHosts(cfg.Hosts); err != nil {
-			return err
+		if !m.disableHostsFileUpdates() {
+			// As we are not the primary resolver in this setup, we need to
+			// explicitly set some single name hosts to ensure that we can resolve
+			// them quickly and get around the 2.3s delay that otherwise occurs due
+			// to multicast timeouts.
+			m.setHosts(cfg.Hosts)
 		}
 	}
 
@@ -436,40 +547,15 @@ func (m *windowsManager) SetDNS(cfg OSConfig) error {
 	// have changed, which makes the DNS settings actually take
 	// effect.
 	//
-	// This command can take a few seconds to run, so run it async, best effort.
-	//
 	// After re-registering DNS, also flush the DNS cache to clear out
 	// any cached split-horizon queries that are no longer the correct
 	// answer.
-	go func() {
-		t0 := time.Now()
-		m.logf("running ipconfig /registerdns ...")
-		cmd := exec.Command("ipconfig", "/registerdns")
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags: windows.DETACHED_PROCESS,
-		}
-		err := cmd.Run()
-		d := time.Since(t0).Round(time.Millisecond)
-		if err != nil {
-			m.logf("error running ipconfig /registerdns after %v: %v", d, err)
-		} else {
-			m.logf("ran ipconfig /registerdns in %v", d)
-		}
-
-		t0 = time.Now()
-		m.logf("running ipconfig /flushdns ...")
-		cmd = exec.Command("ipconfig", "/flushdns")
-		cmd.SysProcAttr = &syscall.SysProcAttr{
-			CreationFlags: windows.DETACHED_PROCESS,
-		}
-		err = cmd.Run()
-		d = time.Since(t0).Round(time.Millisecond)
-		if err != nil {
-			m.logf("error running ipconfig /flushdns after %v: %v", d, err)
-		} else {
-			m.logf("ran ipconfig /flushdns in %v", d)
-		}
-	}()
+	//
+	// Both operations are non-blocking and coalesced: at most one of
+	// each is in flight at a time, with at most one more queued.
+	m.logf("Re-registering DNS and flushing cache")
+	registerDNS()
+	Flush()
 
 	// On initial setup of WSL, the restart caused by --shutdown is slow,
 	// so we do it out-of-line.
@@ -504,6 +590,8 @@ func (m *windowsManager) Close() error {
 	}
 
 	err := m.SetDNS(OSConfig{})
+	// Our hosts file entries must be gone before the process exits.
+	m.hostsOp.Wait()
 	if m.nrptDB != nil {
 		m.nrptDB.Close()
 		m.nrptDB = nil
@@ -551,9 +639,12 @@ func (m *windowsManager) reconfigureDNSRegistration() {
 // the Windows DHCP client from registering Tailscale IP addresses with DNS
 // and sending dynamic updates for our interface to AD domain controllers.
 func (m *windowsManager) configureDNSRegistration(enabled bool) error {
-	prefixen := []winutil.RegistryPathPrefix{
-		winutil.IPv4TCPIPInterfacePrefix,
-		winutil.IPv6TCPIPInterfacePrefix,
+	prefixen := make([]winutil.RegistryPathPrefix, 0, 2)
+	if m.doV4 {
+		prefixen = append(prefixen, winutil.IPv4TCPIPInterfacePrefix)
+	}
+	if m.doV6 {
+		prefixen = append(prefixen, winutil.IPv6TCPIPInterfacePrefix)
 	}
 
 	var (
@@ -607,6 +698,10 @@ func (m *windowsManager) setSingleDWORD(prefix winutil.RegistryPathPrefix, value
 // Further, LLMNR and NetBIOS are being deprecated anyway in favor of MDNS.
 // https://techcommunity.microsoft.com/t5/networking-blog/aligning-on-mdns-ramping-down-netbios-name-resolution-and-llmnr/ba-p/3290816
 func (m *windowsManager) disableNetBIOS() error {
+	if !m.doNetBIOS {
+		return nil
+	}
+
 	return m.setSingleDWORD(winutil.NetBTInterfacePrefix, "NetbiosOptions", 2)
 }
 

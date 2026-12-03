@@ -29,8 +29,10 @@ func (e *Endpoint) StateFields() []string {
 		"multicastTTL",
 		"multicastAddr",
 		"multicastNICID",
+		"ipv6MulticastNICID",
 		"ipv4TOS",
 		"ipv6TClass",
+		"pmtud",
 		"info",
 		"state",
 	}
@@ -46,20 +48,22 @@ func (e *Endpoint) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(2, &e.netProto)
 	stateSinkObject.Save(3, &e.transProto)
 	stateSinkObject.Save(4, &e.waiterQueue)
-	stateSinkObject.Save(5, &e.wasBound)
+	stateSinkObject.SaveBool(5, &e.wasBound)
 	stateSinkObject.Save(6, &e.owner)
-	stateSinkObject.Save(7, &e.writeShutdown)
+	stateSinkObject.SaveBool(7, &e.writeShutdown)
 	stateSinkObject.Save(8, &e.effectiveNetProto)
 	stateSinkObject.Save(9, &e.multicastMemberships)
-	stateSinkObject.Save(10, &e.ipv4TTL)
-	stateSinkObject.Save(11, &e.ipv6HopLimit)
-	stateSinkObject.Save(12, &e.multicastTTL)
+	stateSinkObject.SaveUint8(10, &e.ipv4TTL)
+	stateSinkObject.SaveInt16(11, &e.ipv6HopLimit)
+	stateSinkObject.SaveUint8(12, &e.multicastTTL)
 	stateSinkObject.Save(13, &e.multicastAddr)
 	stateSinkObject.Save(14, &e.multicastNICID)
-	stateSinkObject.Save(15, &e.ipv4TOS)
-	stateSinkObject.Save(16, &e.ipv6TClass)
-	stateSinkObject.Save(17, &e.info)
-	stateSinkObject.Save(18, &e.state)
+	stateSinkObject.Save(15, &e.ipv6MulticastNICID)
+	stateSinkObject.SaveUint8(16, &e.ipv4TOS)
+	stateSinkObject.SaveUint8(17, &e.ipv6TClass)
+	stateSinkObject.Save(18, &e.pmtud)
+	stateSinkObject.Save(19, &e.info)
+	stateSinkObject.Save(20, &e.state)
 }
 
 func (e *Endpoint) afterLoad(context.Context) {}
@@ -71,20 +75,22 @@ func (e *Endpoint) StateLoad(ctx context.Context, stateSourceObject state.Source
 	stateSourceObject.Load(2, &e.netProto)
 	stateSourceObject.Load(3, &e.transProto)
 	stateSourceObject.Load(4, &e.waiterQueue)
-	stateSourceObject.Load(5, &e.wasBound)
+	stateSourceObject.LoadBool(5, &e.wasBound)
 	stateSourceObject.Load(6, &e.owner)
-	stateSourceObject.Load(7, &e.writeShutdown)
+	stateSourceObject.LoadBool(7, &e.writeShutdown)
 	stateSourceObject.Load(8, &e.effectiveNetProto)
 	stateSourceObject.Load(9, &e.multicastMemberships)
-	stateSourceObject.Load(10, &e.ipv4TTL)
-	stateSourceObject.Load(11, &e.ipv6HopLimit)
-	stateSourceObject.Load(12, &e.multicastTTL)
+	stateSourceObject.LoadUint8(10, &e.ipv4TTL)
+	stateSourceObject.LoadInt16(11, &e.ipv6HopLimit)
+	stateSourceObject.LoadUint8(12, &e.multicastTTL)
 	stateSourceObject.Load(13, &e.multicastAddr)
 	stateSourceObject.Load(14, &e.multicastNICID)
-	stateSourceObject.Load(15, &e.ipv4TOS)
-	stateSourceObject.Load(16, &e.ipv6TClass)
-	stateSourceObject.Load(17, &e.info)
-	stateSourceObject.Load(18, &e.state)
+	stateSourceObject.Load(15, &e.ipv6MulticastNICID)
+	stateSourceObject.LoadUint8(16, &e.ipv4TOS)
+	stateSourceObject.LoadUint8(17, &e.ipv6TClass)
+	stateSourceObject.Load(18, &e.pmtud)
+	stateSourceObject.Load(19, &e.info)
+	stateSourceObject.Load(20, &e.state)
 }
 
 func (m *multicastMembership) StateTypeName() string {
@@ -116,6 +122,6 @@ func (m *multicastMembership) StateLoad(ctx context.Context, stateSourceObject s
 }
 
 func init() {
-	state.Register((*Endpoint)(nil))
-	state.Register((*multicastMembership)(nil))
+	state.RegisterNoHooks((*Endpoint)(nil))
+	state.RegisterNoHooks((*multicastMembership)(nil))
 }

@@ -1,4 +1,4 @@
-// Copyright (c) Tailscale Inc & AUTHORS
+// Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 package ts2021
@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,8 +29,10 @@ import (
 	"tailscale.com/tstime"
 	"tailscale.com/types/key"
 	"tailscale.com/types/logger"
+	"tailscale.com/util/httpbody"
 	"tailscale.com/util/mak"
 	"tailscale.com/util/set"
+	"tailscale.com/util/vizerror"
 )
 
 // Client provides a http.Client to connect to tailcontrol over
@@ -86,6 +89,9 @@ type ClientOpts struct {
 	// HealthTracker, if non-nil, is the health tracker to use.
 	HealthTracker *health.Tracker
 
+	// ExtraRootCAs, if non-nil, specifies additional trusted root CAs for TLS.
+	ExtraRootCAs *x509.CertPool
+
 	// DialPlan, if set, is a function that should return an explicit plan
 	// on how to connect to the server.
 	DialPlan func() *tailcfg.ControlDialPlan
@@ -94,6 +100,21 @@ type ClientOpts struct {
 	// protocol version to use instead of the default,
 	// of [tailcfg.CurrentCapabilityVersion].
 	ProtocolVersion uint16
+}
+
+// errNoHTTP2 is returned by [NewClient] when net/http's HTTP/2 support is
+// disabled, which the ts2021 protocol requires.
+var errNoHTTP2 = vizerror.New("unsupported configuration: Tailscale requires Go's HTTP/2 support, but it's disabled (is GODEBUG=http2client=0 set?)")
+
+// transportHasHTTP2 reports whether net/http configured HTTP/2 on tr.
+//
+// net/http sets up HTTP/2 on a Transport once, on first use or Clone, and
+// skips it when HTTP/2 is disabled with GODEBUG=http2client=0 or the
+// nethttpomithttp2 build tag. When it does set it up, it registers an "h2"
+// entry in TLSNextProto, the historical signal that HTTP/2 is enabled.
+func transportHasHTTP2(tr *http.Transport) bool {
+	tr.Clone() // run net/http's one-time HTTP/2 setup on tr
+	return tr.TLSNextProto["h2"] != nil
 }
 
 // NewClient returns a new noiseClient for the provided server and machine key.
@@ -166,6 +187,9 @@ func NewClient(opts ClientOpts) (*Client, error) {
 	// speaks inside the ts2021 Noise encryption. But Go doesn't know about that,
 	// so we use "SetUnencryptedHTTP2" even though it's actually encrypted.
 	tr.Protocols.SetUnencryptedHTTP2(true)
+	if !transportHasHTTP2(tr) {
+		return nil, errNoHTTP2
+	}
 	tr.DialTLSContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
 		return np.dial(ctx)
 	}
@@ -252,6 +276,7 @@ func (nc *Client) dial(ctx context.Context) (*Conn, error) {
 		Logf:            nc.logf,
 		NetMon:          nc.opts.NetMon,
 		HealthTracker:   nc.opts.HealthTracker,
+		ExtraRootCAs:    nc.opts.ExtraRootCAs,
 		Clock:           tstime.StdClock{},
 	}
 	clientConn, err := chd.Dial(ctx)
@@ -309,4 +334,23 @@ func AddLBHeader(req *http.Request, nodeKey key.NodePublic) {
 	if !nodeKey.IsZero() {
 		req.Header.Add(tailcfg.LBHeader, nodeKey.String())
 	}
+}
+
+// Do does req against the control server and caps the response body with
+// httpbody.LimitSize, using the size limit in the request's context per
+// [httpbody.WithMaxSize], [httpbody.DefaultMaxSize] by default, so a
+// malicious or buggy control server cannot make us buffer an unbounded
+// response body. Reads past the cap fail with an error wrapping
+// [httpbody.ErrTooLarge] rather than silently truncating.
+//
+// It shadows the embedded http.Client's Do method, so all noise requests,
+// including those made with [Client.Post] and [Client.DoWithBody], get the
+// cap.
+func (nc *Client) Do(req *http.Request) (*http.Response, error) {
+	res, err := nc.Client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	httpbody.LimitSize(res)
+	return res, nil
 }

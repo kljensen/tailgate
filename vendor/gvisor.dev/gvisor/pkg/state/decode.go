@@ -32,7 +32,7 @@ type internalCallback interface {
 	source() *objectDecodeState
 
 	// callbackRun executes the callback.
-	callbackRun()
+	callbackRun(ds *decodeState)
 }
 
 // userCallback is an implementation of internalCallback.
@@ -44,7 +44,7 @@ func (userCallback) source() *objectDecodeState {
 }
 
 // callbackRun implements internalCallback.callbackRun.
-func (uc userCallback) callbackRun() {
+func (uc userCallback) callbackRun(*decodeState) {
 	uc()
 }
 
@@ -84,7 +84,13 @@ type objectDecodeState struct {
 	// callbacks is a set of callbacks to execute on load.
 	callbacks []internalCallback
 
-	completeEntry
+	pendingEntry odsListElem
+	leafEntry    odsListElem
+}
+
+type odsListElem struct {
+	ods *objectDecodeState
+	odsEntry
 }
 
 // addCallback adds a callback to the objectDecodeState.
@@ -95,35 +101,19 @@ func (ods *objectDecodeState) addCallback(ic internalCallback) {
 	ods.callbacks = append(ods.callbacks, ic)
 }
 
-// findCycleFor returns when the given object is found in the blocking set.
-func (ods *objectDecodeState) findCycleFor(target *objectDecodeState) []*objectDecodeState {
-	for _, ic := range ods.callbacks {
-		other := ic.source()
-		if other != nil && other == target {
-			return []*objectDecodeState{target}
-		} else if childList := other.findCycleFor(target); childList != nil {
-			return append(childList, other)
-		}
-	}
-
-	// This should not occur.
-	Failf("no deadlock found?")
-	panic("unreachable")
-}
-
-// findCycle finds a dependency cycle.
-func (ods *objectDecodeState) findCycle() []*objectDecodeState {
-	return append(ods.findCycleFor(ods), ods)
-}
-
 // source implements internalCallback.source.
 func (ods *objectDecodeState) source() *objectDecodeState {
 	return ods
 }
 
 // callbackRun implements internalCallback.callbackRun.
-func (ods *objectDecodeState) callbackRun() {
+func (ods *objectDecodeState) callbackRun(ds *decodeState) {
 	ods.blockedBy--
+	if ods.blockedBy == 0 {
+		ds.leaves.PushBack(&ods.leafEntry)
+	} else if ods.blockedBy < 0 {
+		Failf("object %d has negative blockedBy: %d", ods.id, ods.blockedBy)
+	}
 }
 
 // decodeState is a graph of objects in the process of being decoded.
@@ -155,7 +145,11 @@ type decodeState struct {
 	deferred map[objectID]wire.Object
 
 	// pending is the set of objects that are not yet complete.
-	pending completeList
+	pending odsList
+
+	// leaves is the set of objects that have no dependencies (blockedBy == 0).
+	// leaves are consumed from the front and appended to the back.
+	leaves odsList
 
 	// stats tracks time data.
 	stats Stats
@@ -185,20 +179,12 @@ func (ds *decodeState) checkComplete(ods *objectDecodeState) bool {
 
 	// Fire all callbacks.
 	for _, ic := range ods.callbacks {
-		ic.callbackRun()
+		ic.callbackRun(ds)
 	}
 
 	// Mark completed.
-	cbs := ods.callbacks
 	ods.callbacks = nil
-	ds.pending.Remove(ods)
-
-	// Recursively check others.
-	for _, ic := range cbs {
-		if other := ic.source(); other != nil && other.blockedBy == 0 {
-			ds.checkComplete(other)
-		}
-	}
+	ds.pending.Remove(&ods.pendingEntry)
 
 	return true // All set.
 }
@@ -223,6 +209,9 @@ func (ds *decodeState) wait(waiter *objectDecodeState, id objectID, callback fun
 
 	// Mark as blocked.
 	waiter.blockedBy++
+	if waiter.blockedBy == 1 {
+		ds.leaves.Remove(&waiter.leafEntry)
+	}
 
 	// No nil can be returned here.
 	other := ds.lookup(id)
@@ -280,6 +269,26 @@ func walkChild(path []wire.Dot, obj reflect.Value) reflect.Value {
 	return obj
 }
 
+func (ds *decodeState) growObjectsByID(id objectID) {
+	if len(ds.objectsByID) < int(id) {
+		ds.objectsByID = append(ds.objectsByID, make([]*objectDecodeState, int(id)-len(ds.objectsByID))...)
+	}
+}
+
+func (ds *decodeState) addObject(id objectID, obj reflect.Value) *objectDecodeState {
+	ods := &objectDecodeState{
+		id:  id,
+		obj: obj,
+	}
+	ods.pendingEntry.ods = ods
+	ods.leafEntry.ods = ods
+	ds.growObjectsByID(id)
+	ds.objectsByID[id-1] = ods
+	ds.pending.PushBack(&ods.pendingEntry)
+	ds.leaves.PushBack(&ods.leafEntry)
+	return ods
+}
+
 // register registers a decode with a type.
 //
 // This type is only used to instantiate a new object if it has not been
@@ -288,11 +297,9 @@ func walkChild(path []wire.Dot, obj reflect.Value) reflect.Value {
 func (ds *decodeState) register(r *wire.Ref, typ reflect.Type) reflect.Value {
 	// Grow the objectsByID slice.
 	id := objectID(r.Root)
-	if len(ds.objectsByID) < int(id) {
-		ds.objectsByID = append(ds.objectsByID, make([]*objectDecodeState, int(id)-len(ds.objectsByID))...)
-	}
 
 	// Does this object already exist?
+	ds.growObjectsByID(id)
 	ods := ds.objectsByID[id-1]
 	if ods != nil {
 		return walkChild(r.Dots, ods.obj)
@@ -303,12 +310,7 @@ func (ds *decodeState) register(r *wire.Ref, typ reflect.Type) reflect.Value {
 		typ = ds.findType(r.Type)
 	}
 	v := reflect.New(typ)
-	ods = &objectDecodeState{
-		id:  id,
-		obj: v.Elem(),
-	}
-	ds.objectsByID[id-1] = ods
-	ds.pending.PushBack(ods)
+	ods = ds.addObject(id, v.Elem())
 
 	// Process any deferred objects & callbacks.
 	if encoded, ok := ds.deferred[id]; ok {
@@ -382,10 +384,11 @@ func (ds *decodeState) decodeStruct(ods *objectDecodeState, obj reflect.Value, e
 	}
 	ds.stats.start(ods.typ)
 	defer ds.stats.done()
-	if sl, ok := obj.Addr().Interface().(SaverLoader); ok {
-		// Note: may be a registered empty struct which does not
-		// implement the saver/loader interfaces.
-		sl.StateLoad(ds.ctx, Source{internal: od})
+	switch value := obj.Addr().Interface().(type) {
+	case SaverLoader:
+		value.StateLoad(ds.ctx, Source{internal: od})
+	case binaryObject:
+		loadBinary(value, rte.Name, Source{internal: od})
 	}
 }
 
@@ -395,10 +398,27 @@ func (ds *decodeState) decodeMap(ods *objectDecodeState, obj reflect.Value, enco
 		// See pointerTo.
 		obj.Set(reflect.MakeMap(obj.Type()))
 	}
+	keyType, valueType := obj.Type().Key(), obj.Type().Elem()
+	// Struct loaders and array element loaders can retain their addresses in
+	// delayed callbacks. Other kinds are copied into the map; interface values
+	// get independent dynamic storage in decodeInterface.
+	reuseKey := keyType.Kind() != reflect.Struct && keyType.Kind() != reflect.Array
+	reuseValue := valueType.Kind() != reflect.Struct && valueType.Kind() != reflect.Array
+	var kv, vv reflect.Value
 	for i := 0; i < len(encoded.Keys); i++ {
+		if i == 0 || !reuseKey {
+			kv = reflect.New(keyType).Elem()
+		} else {
+			// Nil wire values leave the destination unchanged.
+			kv.SetZero()
+		}
+		if i == 0 || !reuseValue {
+			vv = reflect.New(valueType).Elem()
+		} else {
+			vv.SetZero()
+		}
+
 		// Decode the objects.
-		kv := reflect.New(obj.Type().Key()).Elem()
-		vv := reflect.New(obj.Type().Elem()).Elem()
 		ds.decodeObject(ods, kv, encoded.Keys[i])
 		ds.decodeObject(ods, vv, encoded.Values[i])
 		ds.waitObject(ods, encoded.Keys[i], nil)
@@ -429,7 +449,7 @@ func (ds *decodeState) findType(t wire.TypeSpec) reflect.Type {
 		rte := ds.types.Lookup(typeID(x), typ)
 		return rte.LocalType
 	case *wire.TypeSpecPointer:
-		return reflect.PtrTo(ds.findType(x.Type))
+		return reflect.PointerTo(ds.findType(x.Type))
 	case *wire.TypeSpecArray:
 		return reflect.ArrayOf(int(x.Count), ds.findType(x.Type))
 	case *wire.TypeSpecSlice:
@@ -572,38 +592,54 @@ func (ds *decodeState) decodeObject(ods *objectDecodeState, obj reflect.Value, e
 	}
 }
 
+// findCycle finds a dependency cycle after all unblocked objects have completed.
+// Every remaining object has a blocker that is also incomplete. Following one
+// blocker per object must reach a cycle, even if the starting object is only
+// waiting on that cycle. No recursion is needed to construct the error report.
+//
+// Preconditions:
+//   - ds.pending is nonempty.
+//   - All unblocked objects have completed.
+func (ds *decodeState) findCycle() []*objectDecodeState {
+	blockers := make(map[*objectDecodeState]*objectDecodeState)
+	for elem := ds.pending.Front(); elem != nil; elem = elem.Next() {
+		for _, callback := range elem.ods.callbacks {
+			// User callbacks do not represent blocking dependencies.
+			if waiter := callback.source(); waiter != nil {
+				blockers[waiter] = elem.ods
+			}
+		}
+	}
+	visited := make(map[*objectDecodeState]int)
+	var path []*objectDecodeState
+	for obj := ds.pending.Front().ods; obj != nil; obj = blockers[obj] {
+		if start, ok := visited[obj]; ok {
+			return append(path[start:], obj)
+		}
+		visited[obj] = len(path)
+		path = append(path, obj)
+	}
+	Failf("incomplete object has no blocking dependency")
+	panic("unreachable")
+}
+
 // Load deserializes the object graph rooted at obj.
 //
 // This function may panic and should be run in safely().
-func (ds *decodeState) Load(obj reflect.Value) {
+func (ds *decodeState) Load(obj reflect.Value, numObjects uint64) {
 	ds.stats.init()
 	defer ds.stats.fini(func(id typeID) string {
 		return ds.types.LookupName(id)
 	})
 
-	// Create the root object.
-	rootOds := &objectDecodeState{
-		id:  1,
-		obj: obj,
-	}
-	ds.objectsByID = append(ds.objectsByID, rootOds)
-	ds.pending.PushBack(rootOds)
-
-	// Read the number of objects.
-	numObjects, object, err := ReadHeader(&ds.r)
-	if err != nil {
-		Failf("header error: %w", err)
-	}
-	if !object {
-		Failf("object missing")
-	}
+	// Add the root object with ID 1.
+	_ = ds.addObject(1, obj)
 
 	// Decode all objects.
 	var (
 		encoded wire.Object
 		ods     *objectDecodeState
 		id      objectID
-		tid     = typeID(1)
 	)
 	if err := safely(func() {
 		// Decode all objects in the stream.
@@ -616,7 +652,6 @@ func (ds *decodeState) Load(obj reflect.Value) {
 			switch we := encoded.(type) {
 			case *wire.Type:
 				ds.types.Register(we)
-				tid++
 				encoded = nil
 				continue
 			case wire.Uint:
@@ -654,9 +689,7 @@ func (ds *decodeState) Load(obj reflect.Value) {
 	}
 
 	// Check if we have any deferred objects.
-	numDeferred := 0
 	for id, encoded := range ds.deferred {
-		numDeferred++
 		if s, ok := encoded.(*wire.Struct); ok && s.TypeID != 0 {
 			typ := ds.types.LookupType(typeID(s.TypeID))
 			Failf("unused deferred object: ID %d, type %v", id, typ)
@@ -664,31 +697,19 @@ func (ds *decodeState) Load(obj reflect.Value) {
 			Failf("unused deferred object: ID %d, %#v", id, encoded)
 		}
 	}
-	if numDeferred != 0 {
-		Failf("still had %d deferred objects", numDeferred)
-	}
 
 	// Scan and fire all callbacks. We iterate over the list of incomplete
 	// objects until all have been finished. We stop iterating if no
 	// objects become complete (there is a dependency cycle).
 	//
 	// Note that we iterate backwards here, because there will be a strong
-	// tendendcy for blocking relationships to go from earlier objects to
+	// tendency for blocking relationships to go from earlier objects to
 	// later (deeper) objects in the graph. This will reduce the number of
 	// iterations required to finish all objects.
 	if err := safely(func() {
-		for ds.pending.Back() != nil {
-			thisCycle := false
-			for ods = ds.pending.Back(); ods != nil; {
-				if ds.checkComplete(ods) {
-					thisCycle = true
-					break
-				}
-				ods = ods.Prev()
-			}
-			if !thisCycle {
-				break
-			}
+		for elem := ds.leaves.Front(); elem != nil; elem = elem.Next() {
+			ods = elem.ods
+			ds.checkComplete(elem.ods)
 		}
 	}); err != nil {
 		Failf("error executing callbacks: %w\nfor object %#v", err, ods.obj.Interface())
@@ -696,9 +717,9 @@ func (ds *decodeState) Load(obj reflect.Value) {
 
 	// Check if we have any remaining dependency cycles. If there are any
 	// objects left in the pending list, then it must be due to a cycle.
-	if ods := ds.pending.Front(); ods != nil {
+	if ds.pending.Front() != nil {
 		// This must be the result of a dependency cycle.
-		cycle := ods.findCycle()
+		cycle := ds.findCycle()
 		var buf bytes.Buffer
 		buf.WriteString("dependency cycle: {")
 		for i, cycleOS := range cycle {
@@ -708,8 +729,43 @@ func (ds *decodeState) Load(obj reflect.Value) {
 			fmt.Fprintf(&buf, "%q", cycleOS.obj.Type())
 		}
 		buf.WriteString("}")
-		Failf("incomplete graph: %s", string(buf.Bytes()))
+		Failf("incomplete graph: %s", buf.String())
 	}
+}
+
+// Header describes a framed region in a statefile stream.
+type Header struct {
+	// Length is the payload length: for legacy object graphs, the number of
+	// wire objects; for graph-engine object graphs and non-object regions,
+	// the length in bytes.
+	Length uint64
+
+	// Object reports whether this region is an encoded object graph rather
+	// than raw non-state data.
+	Object bool
+
+	// Graph reports whether an object graph uses the graph engine format.
+	Graph bool
+}
+
+// ReadHeaderMode reads an object header and returns its metadata.
+func ReadHeaderMode(r *wire.Reader) (Header, error) {
+	var raw uint64
+	if err := safely(func() {
+		raw = wire.LoadUint(r)
+	}); err != nil {
+		// On the header, pass raw I/O errors.
+		if sErr, ok := err.(*ErrState); ok {
+			return Header{}, sErr.Unwrap()
+		}
+		return Header{}, err
+	}
+
+	return Header{
+		Length: raw &^ (objectFlag | graphObjectFlag),
+		Object: raw&objectFlag != 0,
+		Graph:  raw&graphObjectFlag != 0,
+	}, nil
 }
 
 // ReadHeader reads an object header.
@@ -718,19 +774,6 @@ func (ds *decodeState) Load(obj reflect.Value) {
 // WriteHeader for more information; these functions are exported to allow
 // non-state writes to the file to play nice with debugging tools.
 func ReadHeader(r *wire.Reader) (length uint64, object bool, err error) {
-	// Read the header.
-	err = safely(func() {
-		length = wire.LoadUint(r)
-	})
-	if err != nil {
-		// On the header, pass raw I/O errors.
-		if sErr, ok := err.(*ErrState); ok {
-			return 0, false, sErr.Unwrap()
-		}
-	}
-
-	// Decode whether the object is valid.
-	object = length&objectFlag != 0
-	length &^= objectFlag
-	return
+	hdr, err := ReadHeaderMode(r)
+	return hdr.Length, hdr.Object, err
 }

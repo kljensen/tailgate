@@ -1,4 +1,4 @@
-// Copyright (c) Tailscale Inc & AUTHORS
+// Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 package health
@@ -11,6 +11,7 @@ import (
 
 	"tailscale.com/feature/buildfeatures"
 	"tailscale.com/tailcfg"
+	"tailscale.com/util/mak"
 )
 
 // State contains the health status of the backend, and is
@@ -97,9 +98,8 @@ func (w *Warnable) unhealthyState(ws *warningState) *UnhealthyState {
 	}
 
 	if w != warmingUpWarnable {
-		// Here we tell the frontend that all Warnables depend on warmingUpWarnable. GUIs will silence all warnings until all
-		// their dependencies are healthy. This is a special case to prevent the GUI from showing a bunch of warnings when
-		// the backend is still warming up.
+		// All Warnables implicitly depend on warmingUpWarnable, so that we don't show a bunch of warnings
+		// while the backend is still warming up. See [Tracker.isEffectivelyHealthyLocked].
 		dependsOnWarnableCodes = append(dependsOnWarnableCodes, warmingUpWarnable.Code)
 	}
 
@@ -128,11 +128,7 @@ func (t *Tracker) CurrentState() *State {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if t.warnableVal == nil || len(t.warnableVal) == 0 {
-		return &State{}
-	}
-
-	wm := map[WarnableCode]UnhealthyState{}
+	var wm map[WarnableCode]UnhealthyState
 
 	for w, ws := range t.warnableVal {
 		if !w.IsVisible(ws, t.now) {
@@ -145,7 +141,7 @@ func (t *Tracker) CurrentState() *State {
 			continue
 		}
 		state := w.unhealthyState(ws)
-		wm[w.Code] = state.withETag()
+		mak.Set(&wm, w.Code, state.withETag())
 	}
 
 	for id, msg := range t.lastNotifiedControlMessages {
@@ -165,7 +161,7 @@ func (t *Tracker) CurrentState() *State {
 			}
 		}
 
-		wm[state.WarnableCode] = state.withETag()
+		mak.Set(&wm, state.WarnableCode, state.withETag())
 	}
 
 	return &State{
@@ -191,6 +187,10 @@ func severityFromTailcfg(s tailcfg.DisplayMessageSeverity) Severity {
 func (t *Tracker) isEffectivelyHealthyLocked(w *Warnable) bool {
 	if _, ok := t.warnableVal[w]; !ok {
 		// Warnable not found in the tracker. So healthy.
+		return true
+	}
+	if w != warmingUpWarnable && t.warnableVal[warmingUpWarnable] != nil {
+		// Every Warnable implicitly depends on warmingUpWarnable.
 		return true
 	}
 	for _, d := range w.DependsOn {

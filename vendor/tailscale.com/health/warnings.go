@@ -1,4 +1,4 @@
-// Copyright (c) Tailscale Inc & AUTHORS
+// Copyright (c) Tailscale Inc & contributors
 // SPDX-License-Identifier: BSD-3-Clause
 
 package health
@@ -288,13 +288,25 @@ var applyDiskConfigWarnable = condRegister(func() *Warnable {
 const warmingUpWarnableDuration = 5 * time.Second
 
 // warmingUpWarnable is a Warnable that is reported by the backend when it is starting up, for a maximum time of
-// warmingUpWarnableDuration. The GUIs use the presence of this Warnable to prevent showing any other warnings until
-// the backend is fully started.
+// warmingUpWarnableDuration. While it is unhealthy, the [Tracker] treats all other Warnables as healthy.
 var warmingUpWarnable = condRegister(func() *Warnable {
 	return &Warnable{
 		Code:     tsconst.HealthWarnableWarmingUp,
 		Title:    "Tailscale is starting",
 		Severity: SeverityLow,
 		Text:     StaticMessage("Tailscale is starting. Please wait."),
+	}
+})
+
+// ipForwardingWarnable is a Warnable that warns the user that IP forwarding is disabled
+// but subnet routing or exit node functionality is being used.
+var ipForwardingWarnable = condRegister(func() *Warnable {
+	return &Warnable{
+		Code:                "ip-forwarding-off",
+		Title:               "IP forwarding is off",
+		Severity:            SeverityMedium,
+		MapDebugFlag:        "warn-ip-forwarding-off",
+		Text:                StaticMessage("Subnet routing is enabled, but IP forwarding is disabled. Check that IP forwarding is enabled on your machine."),
+		ImpactsConnectivity: true,
 	}
 })

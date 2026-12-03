@@ -16,38 +16,22 @@ package packet
 
 import (
 	"context"
-	"fmt"
-	"time"
 
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
-// saveReceivedAt is invoked by stateify.
-func (p *packet) saveReceivedAt() int64 {
-	return p.receivedAt.UnixNano()
-}
-
-// loadReceivedAt is invoked by stateify.
-func (p *packet) loadReceivedAt(_ context.Context, nsec int64) {
-	p.receivedAt = time.Unix(0, nsec)
-}
-
 // beforeSave is invoked by stateify.
 func (ep *endpoint) beforeSave() {
 	ep.rcvMu.Lock()
-	defer ep.rcvMu.Unlock()
 	ep.rcvDisabled = true
+	ep.rcvMu.Unlock()
 	ep.stack.RegisterResumableEndpoint(ep)
 }
 
 // afterLoad is invoked by stateify.
 func (ep *endpoint) afterLoad(ctx context.Context) {
-	if !ep.stack.IsSaveRestoreEnabled() {
-		ep.mu.Lock()
-		ep.stack = stack.RestoreStackFromContext(ctx)
-		ep.mu.Unlock()
-	}
 	ep.stack.RegisterRestoredEndpoint(ep)
 }
 
@@ -58,7 +42,8 @@ func (ep *endpoint) Restore(_ *stack.Stack) {
 
 	ep.ops.InitHandler(ep, ep.stack, tcpip.GetStackSendBufferLimits, tcpip.GetStackReceiveBufferLimits)
 	if err := ep.stack.RegisterPacketEndpoint(ep.boundNIC, ep.boundNetProto, ep); err != nil {
-		panic(fmt.Sprintf("RegisterPacketEndpoint(%d, %d, _): %s", ep.boundNIC, ep.boundNetProto, err))
+		log.Warningf("RegisterPacketEndpoint(%d, %d, _) failed during restore with error: %s", ep.boundNIC, ep.boundNetProto, err)
+		return
 	}
 
 	ep.rcvMu.Lock()
