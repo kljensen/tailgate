@@ -140,7 +140,11 @@ func executeProxyRequest(t *testing.T, request string) (statusLine, body string)
 		t.Fatal("handler did not exit after request")
 	}
 	select {
-	case <-writeDone:
+	case writeErr := <-writeDone:
+		// A rejected request may still be writing when we close the pipe.
+		if writeErr != nil && !errors.Is(writeErr, io.ErrClosedPipe) {
+			t.Fatalf("request write: %v", writeErr)
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("request writer did not exit")
 	}
